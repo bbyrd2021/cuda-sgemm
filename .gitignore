@@ -1,0 +1,15 @@
+# build artifacts
+sgemm
+*.o
+*.obj
+
+# profiler outputs
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+*.qdrep
+
+# local-only: coaching config and reference implementation (not my work)
+CLAUDE.md
+.claude/
+sgemm_reference.cu
