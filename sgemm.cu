@@ -1,13 +1,18 @@
 // =============================================================================
-//  sgemm.cu — Brandon's SGEMM ladder, written by hand, rung by rung.
-//  C = alpha*A*B + beta*C, row-major, benchmarked against cuBLAS.
+//  sgemm.cu — SGEMM optimization ladder: how close can hand-written CUDA
+//  get to cuBLAS?  C = alpha*A*B + beta*C, row-major, FP32.
 //
-//  Build:  nvcc -O3 -arch=sm_86 sgemm.cu -o sgemm -lcublas
-//  Run:    CUDA_VISIBLE_DEVICES=0 ./sgemm     (GPU 0 is the idle one)
+//  Four kernels, each one optimization step up from the last:
+//    1. naive          — one thread per output cell, uncoalesced
+//    2. coalesced      — warp reads contiguous addresses
+//    3. smem_tiled     — 32x32 shared-memory tiles, 32x data reuse
+//    4. 2D_blocktile   — register blocking, 8x8 outputs per thread
 //
-//  Everything below the "HOST HARNESS" banner is plumbing (alloc, copy,
-//  cuBLAS reference, verify, timing). The kernels and their launch configs
-//  are YOURS — look for TODO(brandon).
+//  Build:  nvcc -O3 -arch=sm_86 sgemm.cu -o sgemm -lcublas   (sm_86 = Ampere)
+//  Run:    ./sgemm
+//
+//  Measured on an RTX A6000: 309 -> 1699 -> 2953 -> 15574 GFLOP/s
+//  (1.3% -> 7.2% -> 12.5% -> 66.0% of cuBLAS). Details in README.md.
 // =============================================================================
 
 #include <cstdio>
@@ -41,17 +46,11 @@
   } while (0)
 
 // =============================================================================
-//  RUNG 1: NAIVE — TODO(brandon): write sgemm_naive here.
-//
-//  You already derived every piece on paper:
-//    - one thread owns one cell of C
-//    - row/col from blockIdx, blockDim, threadIdx (your two formulas)
-//    - bounds check against M and N
-//    - the k loop, shelf-formula indexing into A and B
-//    - final line applies alpha and beta
+//  RUNG 1: NAIVE — one thread per output cell.
+//  row comes from threadIdx.x, so adjacent threads in a warp sit on adjacent
+//  ROWS: their A/C addresses are 16 KB apart and every warp load costs 32
+//  separate 32-byte sectors. 1 FLOP per value read from memory -> memory-bound.
 // =============================================================================
-
-// TODO(brandon): __global__ void sgemm_naive(...) goes here
 __global__ void sgemm_naive(int M, int N, int K, float alpha, const float *A, const float *B, float beta, float *C)
 {
     uint row = blockIdx.x * blockDim.x + threadIdx.x;
@@ -70,6 +69,12 @@ __global__ void sgemm_naive(int M, int N, int K, float alpha, const float *A, co
     }
 }
 
+// =============================================================================
+//  RUNG 2: COALESCED — identical math, thread mapping rotated.
+//  col now comes from threadIdx.x, so adjacent threads read adjacent addresses:
+//  B loads and C writes coalesce into 4 fully-used sectors, and the A read
+//  becomes a same-address broadcast (1 sector serves the warp). ~5.5x.
+// =============================================================================
 __global__ void sgemm_coalesced(int M, int N, int K, float alpha, const float *A, const float *B, float beta, float *C)
 {
     uint row = blockIdx.y * blockDim.y + threadIdx.y;
@@ -88,6 +93,14 @@ __global__ void sgemm_coalesced(int M, int N, int K, float alpha, const float *A
     }
 }
 
+// =============================================================================
+//  RUNG 3: SHARED-MEMORY TILING — attack the request COUNT, not the pattern.
+//  Each block caches 32x32 tiles of A and B on-chip and slides the window
+//  along K: each float is fetched from DRAM once per block instead of once
+//  per thread (32x less DRAM traffic). Two __syncthreads() fences per chunk:
+//  loaders-before-readers, readers-before-overwrite. No edge guard, so the
+//  barriers stay uniform: requires M, N, K divisible by 32.
+// =============================================================================
 __global__ void sgemm_smem(int M, int N, int K, float alpha, const float *A, const float *B, float beta, float *C)
 {
     uint const TS = 32;
@@ -121,6 +134,15 @@ __global__ void sgemm_smem(int M, int N, int K, float alpha, const float *A, con
 
 }
 
+// =============================================================================
+//  RUNG 4: 2D BLOCK TILING (register blocking) — raise arithmetic intensity.
+//  256 threads per block, each owning an 8x8 patch of a 128x128 block tile.
+//  Per dot-step a thread copies 8 A-values + 8 B-values from shared memory
+//  into registers and does all 64 FMAs (an outer product): 8 FLOPs per
+//  shared-memory read instead of 1. Registers per thread go up, occupancy
+//  goes down — deliberately traded for ILP and reuse. Requires M, N divisible
+//  by 128 and K by 8.
+// =============================================================================
 __global__ void sgemm_blocktile(int M, int N, int K, float alpha, const float *A, const float *B, float beta, float *C)
 {
     uint const BM = 128;
@@ -206,7 +228,7 @@ __global__ void sgemm_blocktile(int M, int N, int K, float alpha, const float *A
 
 
 // =============================================================================
-//  HOST HARNESS — plumbing, not interview material. Don't memorize this.
+//  HOST HARNESS — allocation, cuBLAS reference, verification, timing.
 // =============================================================================
 static float gflops(int M, int N, int K, float ms) {
   double flop = 2.0 * (double)M * N * K;   // one MAC = 2 FLOPs
@@ -257,31 +279,11 @@ int main() {
   cublasHandle_t handle;
   CUBLAS_CHECK(cublasCreate(&handle));
 
-  // ===========================================================================
-  //  LAUNCH CONFIGURATION — TODO(brandon)
-  //
-  //  A "launch config" answers exactly two questions:
-  //    1. How big is one block of threads?          -> dim3 block(x, y);
-  //    2. How many blocks does the grid need so     -> dim3 grid(x, y);
-  //       that (blocks * threads-per-block) covers
-  //       every cell of the 4096 x 4096 C?
-  //
-  //  Facts you get for free:
-  //    - Hardware cap: a block can hold AT MOST 1024 threads total.
-  //    - Threads are issued in warps of 32; threadIdx.x varies fastest.
-  //    - CEIL_DIV(total, per_block) tells you how many blocks cover a dim.
-  //
-  //  Then a launch looks like:  kernel<<<grid, block>>>(args...);
-  // ===========================================================================
-
-  // TODO(brandon): dim3 block, grid for the naive kernel go here
+  // ---- launch configurations ------------------------------------------------
+  // naive maps rows to the x axis; the later kernels map cols to x (that swap
+  // IS the coalescing fix), so their grids cover N along x and M along y.
   dim3 block(32,32);
   dim3 grid(CEIL_DIV(M, 32), CEIL_DIV(N, 32));
-
-  // Coalesced rung: your kernel now takes col from blockIdx.x and row from
-  // blockIdx.y, so which matrix edge does grid.x have to cover now?
-  // (Same numbers today since M == N, but get the letters right.)
-  // TODO(brandon): dim3 gridCoal(CEIL_DIV(?, 32), CEIL_DIV(?, 32));
   dim3 gridCoal(CEIL_DIV(N, 32), CEIL_DIV(M, 32));
 
   // cuBLAS is column-major; to get row-major C = A*B we compute C^T = B^T*A^T
@@ -292,9 +294,7 @@ int main() {
   };
 
   auto run_naive = [&]() {
-    // TODO(brandon): launch your kernel:  sgemm_naive<<<grid, block>>>(M, N, K, alpha, dA, dB, beta, dC);
     sgemm_naive<<<grid, block>>>(M, N, K, alpha, dA, dB, beta, dC);
-
   };
 
   auto run_coalesced = [&]() {
